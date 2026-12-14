@@ -127,8 +127,8 @@ Scope: all, web, llm, api. MUST rules only; SHOULD rules and the reason for each
 - **Extension:** TypeScript 5.5 + Chrome MV3 + Vite 7 + CRXJS
 - **Backend:** Node.js + Fastify 5 + Zod
 - **LLM:** Anthropic `claude-haiku-4-5-20251001` (primary) / `claude-sonnet-5-5` (fallback). Source of truth: `MODEL_POLICY` in `src/shared/constants.ts`
-- **Persistence:** in-memory `MemorySegmentRepository` today (`getRepository()` in `src/api/repositories/segment-repository.ts`). PostgreSQL 16 + Redis 7 are provisioned (`infra/docker-compose.yml`, `infra/db/migrations/001_init.sql`, Terraform) and `pg` / `ioredis` are installed, but no repository uses them yet
-- **Infrastructure:** Docker 24, Terraform 1.9, AWS ECS Fargate + ALB
+- **Persistence:** Postgres (`PostgresSegmentRepository`) with an optional Redis cache (`CachedSegmentRepository`, `src/api/repositories/redis-cache.ts`) in production, wired in `src/api/persistence.ts`; `MemorySegmentRepository` in dev/test (`src/api/repositories/segment-repository.ts`). Schema: `infra/db/migrations/001_init.sql`
+- **Infrastructure:** API on the self-hosted DevSpeak Labs box (`docs/runbooks/deploy-box.md`); the Terraform/ECS files in `infra/` are the original plan and are not deployed
 - **CI/CD:** GitHub Actions (`.github/workflows/ci-main.yml`: lint, typecheck, test with coverage, extension build) + ESLint + Prettier + Vitest + Playwright
 
 ## Development Workflow
@@ -198,7 +198,7 @@ Fastify API (/v1/segments)
   ↓ cache miss → classify with Claude
 Claude LLM (Haiku primary, Sonnet fallback)
   ↓ persist + cache
-SegmentRepository (in-memory today, TTL 30d; Postgres + Redis planned)
+SegmentRepository (Postgres + optional Redis in production, in-memory in dev/test, TTL 30d)
 ```
 
 ### Directory Structure
@@ -240,7 +240,7 @@ SegmentRepository (in-memory today, TTL 30d; Postgres + Redis planned)
 │   │   │   ├── sponsorblock.ts    # SponsorBlock fallback (off unless SPONSORBLOCK_ENABLED)
 │   │   │   └── transcript-fetcher.ts  # SSRF allowlist + timedtext fetch
 │   │   └── repositories/
-│   │       └── segment-repository.ts   # SegmentRepository interface + in-memory impl
+│   │       └── segment-repository.ts   # SegmentRepository interface + in-memory impl (Postgres: persistence.ts)
 │   ├── shared/
 │   │   ├── types.ts               # SponsorSegment, VideoAnalysis, UserPolicy
 │   │   ├── validators.ts          # Zod schemas for API contracts
@@ -255,7 +255,7 @@ SegmentRepository (in-memory today, TTL 30d; Postgres + Redis planned)
 │   ├── terraform/
 │   │   ├── main.tf
 │   │   └── ecs.tf
-│   ├── db/migrations/001_init.sql # Postgres schema (not yet wired into the API)
+│   ├── db/migrations/001_init.sql # Postgres schema (used by the production repositories)
 │   ├── Dockerfile.api
 │   └── docker-compose.yml         # Local dev (postgres + redis)
 ├── .github/
@@ -322,9 +322,9 @@ See `src/shared/types.ts` for domain types:
 
 ### Cache & Persistence
 
-- **Repository today:** in-memory map keyed by `videoId`, TTL 30d (`MemorySegmentRepository`)
-- **Planned Redis:** `seg:{videoId}` → JSON `VideoAnalysis`, TTL 30d (spec; not implemented)
-- **PostgreSQL schema:** `video_analyses` table (indexed on `expires_at`, `channel_id`), `sponsor_segments` with GIST exclusion for overlapping segments, `telemetry_events` — in `infra/db/migrations/001_init.sql`, not yet read or written by the API
+- **Repository:** Postgres in production (`PostgresSegmentRepository`); in-memory map keyed by `videoId` in dev/test (`MemorySegmentRepository`); TTL 30d
+- **Redis cache (optional):** `seg:{videoId}` → JSON `VideoAnalysis` (`CachedSegmentRepository` in `src/api/repositories/redis-cache.ts`)
+- **PostgreSQL schema:** `video_analyses` table (indexed on `expires_at`, `channel_id`), `sponsor_segments` with GIST exclusion for overlapping segments, `telemetry_events` — in `infra/db/migrations/001_init.sql`
 - **In-flight deduplication:** the service worker's `inflight` map prevents duplicate API calls for the same `videoId`
 - **Chrome storage:** policy in `chrome.storage.sync`, install token in `chrome.storage.local`; not server-side
 - Pointer cursor (ES-6.6): src/extension/ui/tokens.css (popup + options) and the toast's shadow CSS; disabled → not-allowed. Guards: src/tests/unit/cursor-pointer.test.ts, src/tests/e2e/cursor-pointer.spec.ts.
@@ -344,7 +344,7 @@ See `src/shared/types.ts` for domain types:
 
 - All `/v1/*` endpoints tested against Zod schemas
 - Contract validation in CI; schema drift fails pipeline
-- No such suite or `src/tests/integration/` directory exists yet
+- No Pact/Schemathesis suite exists yet; `src/tests/integration/` holds the persistence and adapter-contract tests
 
 ### E2E Tests (Playwright + fixture YouTube page)
 
@@ -365,7 +365,7 @@ See `src/shared/types.ts` for domain types:
 
 ### Secrets Management
 
-- **Anthropic API key:** AWS Secrets Manager, injected at ECS runtime only
+- **Anthropic API key:** a box service secret (`docs/runbooks/deploy-box.md`), injected at runtime; never in the image or the repo
 - **Git protection:** `git-secrets` + GitHub secret scanning block `sk-ant-*` pattern
 - **Install tokens:** Opaque random, generated per browser profile
 
